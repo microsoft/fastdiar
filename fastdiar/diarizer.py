@@ -222,7 +222,12 @@ class StreamingDiarizer:
 
     def similarity(self, frame: int, speaker: int) -> float:
         """Cosine similarity of an emitted ``frame`` to the current centroid of ``speaker``."""
-        return self.online.similarity(frame, self._cluster_of[speaker])
+        cluster = self.online.frame_labels.get(frame)
+        if cluster is None:
+            cluster = self._cluster_of.get(speaker)
+        if cluster is None:
+            return float("nan")
+        return self.online.similarity(frame, cluster)
 
     def _emit_frame(self, frame: int, cluster: int | None, finalized: list) -> None:
         """Append one labeled frame to the open turn, merging contiguous runs."""
