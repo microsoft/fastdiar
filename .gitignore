@@ -443,3 +443,8 @@ _site/
 .bundle/
 vendor/
 Gemfile.lock
+
+# Optional Cython extension build artifacts
+fastdiar/*.so
+fastdiar/*.pyd
+fastdiar/_median_kernel.c
