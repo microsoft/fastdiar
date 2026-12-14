@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 
 import heapq
+from array import array
 from collections.abc import Iterator
 
 import numpy as np
@@ -89,11 +90,11 @@ class OnlineClustering:
         self.max_delay_frames = round(max_delay_sec / sec_per_frame)
 
         self.embeddings = np.empty((0, 0), dtype=np.float32)
-        self.vad_labels = []
-        self.clusters = {}
-        self.speech_clusters = {}
-        self.frame_labels = {}  # frame id -> cluster id, None for silence
-        self.medians = []  # per cluster: median frame ids, None once merged away
+        self.vad_labels = _BoolList()
+        self.clusters = _IndexLists()
+        self.speech_clusters = _IndexLists()
+        self.frame_labels = _FrameLabels()  # frame id -> cluster id, None for silence
+        self.medians = _AnchorLists()  # per cluster: anchor frame ids, None once merged away
         self.unprocessed = []
         self.next_frame = 0  # next frame id to emit
         self._buffer = None  # growing backing store of `embeddings`
@@ -141,7 +142,7 @@ class OnlineClustering:
         if not groups:
             return
 
-        merged_speech_clusters = {}
+        merged_speech_clusters = _IndexLists()
         for lbl, group in groups.items():
             merged_speech_clusters[int(lbl)] = [
                 idx for cur_lbl in group for idx in self.speech_clusters[cur_lbl]
@@ -342,7 +343,9 @@ class OnlineClustering:
             if len(indices) == 0:
                 continue
             clust_ids.append(lbl)
-            speech_medians.append(np.median(self.embeddings[indices], axis=0))
+            speech_medians.append(
+                np.median(self.embeddings[np.asarray(indices, dtype=np.int32)], axis=0)
+            )
         if len(clust_ids) < 2:
             return {}
 
@@ -400,3 +403,175 @@ class OnlineClustering:
         while self.next_frame <= last_frame and self.next_frame in self.frame_labels:
             yield self.next_frame, self.frame_labels[self.next_frame]
             self.next_frame += 1
+
+
+class _BoolList:
+    """Speech mask with list indexing. Storage is one bool per frame."""
+
+    def __init__(self) -> None:
+        self._values = np.zeros(0, dtype=np.bool_)
+        self._size = 0
+
+    def append(self, value) -> None:
+        if len(self._values) == 0:
+            self._values = np.empty(16, dtype=np.bool_)
+        elif self._size == len(self._values):
+            grown = np.empty(self._size * 2, dtype=np.bool_)
+            grown[: self._size] = self._values[: self._size]
+            self._values = grown
+        self._values[self._size] = bool(value)
+        self._size += 1
+
+    def __len__(self) -> int:
+        return self._size
+
+    def __getitem__(self, index):
+        view = self._values[: self._size]
+        if isinstance(index, slice):
+            return [bool(v) for v in view[index]]
+        return bool(view[index])
+
+
+class _FrameLabels:
+    """Assigned frame labels. ``None`` is silence; missing frames are absent."""
+
+    _ABSENT = np.int32(-2)
+    _SILENCE = np.int32(-1)
+
+    def __init__(self) -> None:
+        self._values = np.full(0, self._ABSENT, dtype=np.int32)
+        self._assigned = 0
+
+    def _ensure(self, index: int) -> None:
+        if index < 0:
+            raise IndexError("frame index must be non-negative")
+        if index < len(self._values):
+            return
+        grown = np.full(
+            max(index + 1, max(16, len(self._values) * 2)),
+            self._ABSENT,
+            dtype=np.int32,
+        )
+        if self._values.size:
+            grown[: len(self._values)] = self._values
+        self._values = grown
+
+    def __setitem__(self, index: int, value: int | None) -> None:
+        idx = int(index)
+        self._ensure(idx)
+        previous = int(self._values[idx])
+        stored = self._SILENCE if value is None else np.int32(value)
+        if previous == int(self._ABSENT):
+            self._assigned += 1
+        self._values[idx] = stored
+
+    def __getitem__(self, index: int) -> int | None:
+        idx = int(index)
+        if idx < 0 or idx >= len(self._values):
+            raise KeyError(index)
+        stored = int(self._values[idx])
+        if stored == int(self._ABSENT):
+            raise KeyError(index)
+        return None if stored < 0 else stored
+
+    def __contains__(self, index: object) -> bool:
+        if not isinstance(index, int | np.integer):
+            return False
+        idx = int(index)
+        return 0 <= idx < len(self._values) and int(self._values[idx]) != int(self._ABSENT)
+
+    def get(self, index: int, default=None):
+        return self[index] if index in self else default
+
+    def __len__(self) -> int:
+        return self._assigned
+
+    def __iter__(self) -> Iterator[int]:
+        absent = int(self._ABSENT)
+        for idx in range(len(self._values)):
+            if int(self._values[idx]) != absent:
+                yield idx
+
+    def keys(self) -> Iterator[int]:
+        return iter(self)
+
+    def values(self) -> Iterator[int | None]:
+        absent = int(self._ABSENT)
+        for idx in range(len(self._values)):
+            stored = int(self._values[idx])
+            if stored != absent:
+                yield None if stored < 0 else stored
+
+    def items(self) -> Iterator[tuple[int, int | None]]:
+        absent = int(self._ABSENT)
+        for idx in range(len(self._values)):
+            stored = int(self._values[idx])
+            if stored != absent:
+                yield idx, (None if stored < 0 else stored)
+
+
+class _Int32List:
+    """Compact member ids with amortized append and zero-copy NumPy reads."""
+
+    def __init__(self, values=()) -> None:
+        self._values = array("i", (int(item) for item in values))
+
+    def append(self, value: int) -> None:
+        self._values.append(int(value))
+
+    def extend(self, values) -> None:
+        if isinstance(values, _Int32List):
+            self._values.extend(values._values)
+        else:
+            self._values.extend(int(item) for item in values)
+
+    def __iter__(self):
+        return iter(self._values)
+
+    def __len__(self) -> int:
+        return len(self._values)
+
+    def __getitem__(self, index):
+        value = self._values[index]
+        if isinstance(index, slice):
+            return list(value)
+        return int(value)
+
+    def __bool__(self) -> bool:
+        return bool(self._values)
+
+    def __array__(self, dtype=None, copy=None):
+        values = np.frombuffer(self._values, dtype=np.int32)
+        if dtype is not None and np.dtype(dtype) != values.dtype:
+            if copy is False:
+                raise ValueError("dtype conversion requires a copy")
+            return values.astype(dtype)
+        return values.copy() if copy else values
+
+
+class _IndexLists(dict):
+    """Dict of cluster id to int32 member lists, including empty lists."""
+
+    def __setitem__(self, key, value) -> None:
+        if not isinstance(value, _Int32List):
+            value = _Int32List(value)
+        super().__setitem__(key, value)
+
+    def setdefault(self, key, default=()):
+        if key not in self:
+            self[key] = default
+        return self[key]
+
+
+class _AnchorLists(list):
+    """Anchor ids per cluster. ``None`` means the cluster was merged away."""
+
+    def __setitem__(self, index, value) -> None:
+        if value is not None and not isinstance(value, _Int32List):
+            value = _Int32List(value)
+        super().__setitem__(index, value)
+
+    def append(self, value) -> None:
+        if value is not None and not isinstance(value, _Int32List):
+            value = _Int32List(value)
+        super().append(value)
