@@ -109,3 +109,59 @@ def test_online_clustering_end_to_end_preserves_invariants(online_merge, post_pr
     for idx, is_speech in enumerate(vad):
         if not is_speech:
             assert cluster.frame_labels[idx] is None
+
+
+def test_running_median_matches_numpy_in_native_and_fallback_modes(monkeypatch):
+    import fastdiar.clustering as clustering_mod
+    from fastdiar.clustering import _RunningMedian
+
+    assert clustering_mod._add_heap is not None
+
+    for use_native in (True, False):
+        if not use_native:
+            monkeypatch.setattr(clustering_mod, "_add_heap", None)
+        for dim in (1, 7, 192):
+            for order in ("random", "ascending", "descending", "ties"):
+                rng = np.random.default_rng(91)
+                vectors = rng.standard_normal((130, dim)).astype(np.float32)
+                if order == "ascending":
+                    vectors.sort(axis=0)
+                elif order == "descending":
+                    vectors = np.sort(vectors, axis=0)[::-1]
+                elif order == "ties":
+                    vectors = np.round(vectors)
+
+                running = _RunningMedian(dim, np.float32)
+                assert running._native is use_native
+                assert np.array_equal(running.value(), np.zeros(dim, dtype=np.float32))
+                for index, vector in enumerate(vectors, 1):
+                    running.add(vector)
+                    if index < 20 or index in (31, 32, 33, 63, 64, 65, 128, 129, 130):
+                        np.testing.assert_array_equal(
+                            running.value(), np.median(vectors[:index], axis=0)
+                        )
+
+
+def test_running_median_invalid_input_is_atomic_and_float64_uses_fallback():
+    from fastdiar.clustering import _RunningMedian
+
+    running = _RunningMedian(3, np.float32)
+    running.add(np.array([1.0, 2.0, 3.0], dtype=np.float32))
+    snapshot = running.value()
+    for invalid in ([1.0, 2.0], [np.nan, 2.0, 3.0], [1.0, np.inf, 3.0]):
+        with pytest.raises(ValueError):
+            running.add(invalid)
+        assert running.count == 1
+        np.testing.assert_array_equal(running.value(), snapshot)
+
+    # Noncontiguous input works without mutating previous snapshots.
+    running.add(np.arange(6, dtype=np.float32)[::2])
+    np.testing.assert_array_equal(running.value(), [0.5, 2.0, 3.5])
+    np.testing.assert_array_equal(snapshot, [1.0, 2.0, 3.0])
+
+    # Non-float32 dtypes fall back to exact Python heapq without truncation.
+    f64 = _RunningMedian(2, np.float64)
+    assert not f64._native
+    v = np.array([1.0 + 1e-12, 2.0 - 1e-12], dtype=np.float64)
+    f64.add(v)
+    np.testing.assert_array_equal(f64.value(), v)

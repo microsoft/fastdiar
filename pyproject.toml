@@ -12,6 +12,9 @@ license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dynamic = ["dependencies"]
 
+[project.optional-dependencies]
+native = ["Cython>=3.0"]
+
 [project.scripts]
 fastdiar-diarize = "fastdiar.run_diarizer:main"
 fastdiar-embed = "fastdiar.run_encoder:main"

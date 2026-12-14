@@ -9,6 +9,11 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 
+try:
+    from fastdiar._median_kernel import add_heap as _add_heap
+except ImportError:
+    _add_heap = None
+
 
 class _RunningMedian:
     """Exact per-dimension median of a growing set of vectors.
@@ -17,15 +22,41 @@ class _RunningMedian:
     min-heap, so adding a vector costs O(d log n) instead of a new median over
     all n vectors (O(d n), which makes a whole stream quadratic). :meth:`value`
     equals ``np.median(vectors, axis=0)`` exactly.
+
+    When the optional Cython kernel is built and ``dtype`` is ``float32``,
+    heaps are stored in contiguous ``float32`` arrays rather than Python floats.
     """
 
     def __init__(self, dim: int, dtype) -> None:
-        self.dtype = dtype
-        self._lower = [[] for _ in range(dim)]  # negated values: max-heaps
-        self._upper = [[] for _ in range(dim)]
+        self.dtype = np.dtype(dtype)
+        self._dim = int(dim)
+        self._native = _add_heap is not None and self.dtype == np.float32
+        if self._native:
+            self._lower = np.empty((8, self._dim), dtype=np.float32)
+            self._upper = np.empty((8, self._dim), dtype=np.float32)
+        else:
+            self._lower = [[] for _ in range(self._dim)]  # negated values: max-heaps
+            self._upper = [[] for _ in range(self._dim)]
         self.count = 0
 
     def add(self, vec: np.ndarray) -> None:
+        if self._native:
+            row = np.ascontiguousarray(np.asarray(vec, dtype=np.float32).reshape(-1))
+            if row.size != self._dim:
+                raise ValueError("median vector dimension changed")
+            if not np.isfinite(row).all():
+                raise ValueError("median vector must be finite")
+            half = self.count // 2
+            if half == len(self._lower):
+                lower = np.empty((half * 2, self._dim), dtype=np.float32)
+                upper = np.empty_like(lower)
+                lower[:half] = self._lower
+                upper[:half] = self._upper
+                self._lower, self._upper = lower, upper
+            _add_heap(self._lower, self._upper, row, self.count)
+            self.count += 1
+            return
+
         for x, lower, upper in zip(vec.tolist(), self._lower, self._upper, strict=True):
             if not lower or x <= -lower[0]:
                 heapq.heappush(lower, -x)
@@ -38,6 +69,13 @@ class _RunningMedian:
         self.count += 1
 
     def value(self) -> np.ndarray:
+        if self.count <= 0:
+            return np.zeros(self._dim, dtype=self.dtype)
+        if self._native:
+            if self.count % 2:
+                return self._lower[0].astype(self.dtype)
+            median = np.mean(np.stack([self._lower[0], self._upper[0]]), axis=0)
+            return np.asarray(median, dtype=self.dtype)
         lower = np.array([-heap[0] for heap in self._lower], dtype=self.dtype)
         if self.count % 2:
             return lower
