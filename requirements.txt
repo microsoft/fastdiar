@@ -5,7 +5,7 @@ numpy==2.2.6
 scipy==1.15.1
 silero-vad==6.2.1
 tqdm==4.67.1
-gradio==6.28.0
+gradio==6.32.0
 pandas==2.2.3
 pyannote.core==6.0.1
 pyannote.database==6.1.1
